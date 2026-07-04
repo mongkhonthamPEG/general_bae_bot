@@ -1,0 +1,1 @@
+ALTER TABLE `guild_settings` ADD `disable_compressor` integer DEFAULT false NOT NULL;

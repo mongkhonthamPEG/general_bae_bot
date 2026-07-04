@@ -34,6 +34,7 @@ const command: Command = {
         nodeOptions: {
           metadata: interaction,
           volume: settings.defaultVolume,
+          disableCompressor: settings.disableCompressor,
           leaveOnEmpty: true,
           leaveOnEmptyCooldown: 300_000,
           leaveOnEnd: true,

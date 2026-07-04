@@ -8,6 +8,7 @@ const envSchema = z.object({
   SPOTIFY_CLIENT_ID: z.string().optional(),
   SPOTIFY_CLIENT_SECRET: z.string().optional(),
   DATABASE_PATH: z.string().default("data/general-bae.sqlite"),
+  PLAYER_DEBUG: z.coerce.boolean().default(false),
 });
 
 const parsed = envSchema.safeParse(process.env);

@@ -16,3 +16,10 @@ export function setGuildVolume(guildId: string, volume: number) {
     .onConflictDoUpdate({ target: guildSettings.guildId, set: { defaultVolume: volume } })
     .run();
 }
+
+export function setGuildCompressor(guildId: string, disableCompressor: boolean) {
+  db.insert(guildSettings)
+    .values({ guildId, disableCompressor })
+    .onConflictDoUpdate({ target: guildSettings.guildId, set: { disableCompressor } })
+    .run();
+}
