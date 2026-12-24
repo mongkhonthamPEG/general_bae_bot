@@ -33,10 +33,11 @@ const command: Command = {
     }
 
     const existing = getPlayer(voice.guild.id);
-    if (existing && existing.channelId !== voice.id) {
+    const isElsewhere = existing !== undefined && existing.channelId !== voice.id;
+    if (isElsewhere && existing.inUse) {
       return void (await refuse(`I'm already playing in <#${existing.channelId}>. Join me there!`));
     }
-    if (!existing && (!voice.joinable || !voice.speakable)) {
+    if ((!existing || isElsewhere) && (!voice.joinable || !voice.speakable)) {
       return void (await refuse(`I'm not allowed to join and speak in ${voice}, or it's full.`));
     }
 
@@ -46,6 +47,8 @@ const command: Command = {
       if (error instanceof UserError) return void (await refuse(error.message));
       throw error;
     }
+
+    if (isElsewhere) existing.destroy();
 
     // Take the player before replying, so a second /play right behind this one shares it.
     const text = interaction.channel?.isSendable() ? interaction.channel : null;

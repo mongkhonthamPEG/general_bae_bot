@@ -1,5 +1,7 @@
 /** An error whose message is written for Discord users and safe to show them. */
-export class UserError extends Error {}
+export class UserError extends Error {
+  override name = "UserError";
+}
 
 const YOUTUBE_HOSTS = new Set(["youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com"]);
 

@@ -13,7 +13,7 @@ async function main() {
   await keepYtDlpUpdated();
 
   const shutDown = async () => {
-    stopAllPlayers();
+    await stopAllPlayers();
     await client.destroy();
     process.exit(0);
   };

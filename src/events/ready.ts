@@ -12,7 +12,6 @@ const event: BotEvent<Events.ClientReady> = {
       const payload = client.commands.map((command) => command.data.toJSON());
       if (config.DISCORD_DEV_GUILD_ID) {
         await client.application.commands.set(payload, config.DISCORD_DEV_GUILD_ID);
-        await client.application.commands.set([]);
       } else {
         await client.application.commands.set(payload);
         // Clear commands left over from dev-guild mode, which would otherwise show up twice.

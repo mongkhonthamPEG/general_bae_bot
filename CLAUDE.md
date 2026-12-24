@@ -18,7 +18,7 @@ npm run typecheck
 npm run lint
 ```
 
-Slash commands are registered on every start (`src/events/ready.ts`). There is no separate deploy step.
+Slash commands are registered on every start (`src/events/ready.ts`). There is no separate deploy step. With `DISCORD_DEV_GUILD_ID` set, only that guild's commands change, so a development copy can't remove the live bot's commands. Commands show twice in that guild if the live bot is in it too.
 
 ## Environment
 
@@ -35,9 +35,11 @@ A command may also export `button`. A button whose custom id equals the command'
 ### Music (`src/features/music/`)
 
 - `request.ts`: turns user input into a lookup. Only YouTube and single Spotify links are allowed, and links are rebuilt from their ID. Keep it that way: yt-dlp fetches any URL it is given, including ones on the operator's network.
-- `track.ts`: the only code that runs yt-dlp. `findAndLoad` gets the track info and audio from one process, which is quicker for the first track; `find` gets only the info. Audio is buffered whole in memory so a long pause can't break the download. Only the current and next tracks are loaded.
+- `track.ts`: finds and downloads tracks with yt-dlp. `findAndLoad` gets the track info and audio from one process, which is quicker for the first track; `find` gets only the info. Audio is buffered whole in memory so a long pause can't break the download. Only the current and next tracks are loaded.
 - `player.ts`: one `GuildPlayer` per guild, holding the queue, voice connection, player card and leave timer. It exists only while the bot is in voice.
-- `ytDlpUpdates.ts`: updates yt-dlp at startup and daily while no player exists.
+- `ytDlpUpdates.ts`: checks yt-dlp's version, and updates it at startup and daily while no player exists.
+
+Tests use the real code with two fakes from `src/testing/`: Discord (`fakeDiscord.ts`, import it first) and the yt-dlp program (`fakeYtDlp.mjs`). Test through `GuildPlayer`'s public methods and `/play`'s `execute`.
 
 Throw `UserError` for any failure a Discord user should read about.
 

@@ -42,8 +42,9 @@ export function isAnyPlayerActive(): boolean {
   return players.size > 0;
 }
 
-export function stopAllPlayers() {
-  for (const player of players.values()) player.destroy();
+/** Resolves once every player card is gone from Discord. */
+export async function stopAllPlayers() {
+  await Promise.all([...players.values()].map((player) => player.destroy()));
 }
 
 export function formatTrack(track: Track): string {
@@ -67,12 +68,12 @@ export class GuildPlayer {
   });
   private readonly connection: VoiceConnection;
   private readonly guild;
-  private readonly initialChannelId: string;
   private adding: Promise<unknown> = Promise.resolve();
   private pendingAdds = 0;
   private cardUpdate: Promise<void> = Promise.resolve();
   private card: Message | null = null;
   private leaveTimer: NodeJS.Timeout | null = null;
+  private hasPlayed = false;
   private destroyed = false;
 
   constructor(
@@ -80,7 +81,6 @@ export class GuildPlayer {
     private readonly text: SendableChannels | null,
   ) {
     this.guild = voice.guild;
-    this.initialChannelId = voice.id;
     this.connection = joinVoiceChannel({
       guildId: voice.guild.id,
       channelId: voice.id,
@@ -91,13 +91,18 @@ export class GuildPlayer {
     this.connection.on(VoiceConnectionStatus.Destroyed, () => this.destroy());
     this.connection.on(VoiceConnectionStatus.Disconnected, () => void this.recoverConnection());
 
-    this.audio.on("error", ({ message }) => this.announceFailure(this.current, message));
+    this.audio.on("error", (error) => this.announceFailure(this.current, error));
     this.audio.on(AudioPlayerStatus.Idle, () => this.playNext());
   }
 
   /** The channel the bot is in now, which changes if someone drags it elsewhere. */
   get channelId(): string {
-    return this.guild.members.me?.voice.channelId ?? this.initialChannelId;
+    return this.connection.joinConfig.channelId!;
+  }
+
+  /** Whether a track is on or being loaded, as opposed to waiting around for the next request. */
+  get inUse(): boolean {
+    return this.current !== null || this.pendingAdds > 0;
   }
 
   get paused(): boolean {
@@ -114,7 +119,7 @@ export class GuildPlayer {
     return result.finally(() => {
       this.pendingAdds--;
       // Don't sit in the channel when the very first request fails.
-      if (!this.current && this.pendingAdds === 0 && !this.card) this.destroy();
+      if (!this.hasPlayed && this.pendingAdds === 0) this.destroy();
       else this.updateLeaveTimer();
     });
   }
@@ -178,11 +183,12 @@ export class GuildPlayer {
       if (!next) break;
       const stream = next.load();
       if (stream.destroyed) {
-        this.announceFailure(next, stream.errored?.message);
+        this.announceFailure(next, stream.errored);
         next.unload();
         continue;
       }
       this.current = next;
+      this.hasPlayed = true;
       this.audio.play(createAudioResource(stream, { inputType: StreamType.WebmOpus }));
     }
 
@@ -191,7 +197,10 @@ export class GuildPlayer {
     this.updateLeaveTimer();
   }
 
-  private announceFailure(track: Track | null, reason = "The download failed.") {
+  private announceFailure(track: Track | null, error: Error | null) {
+    console.error("[player]", error);
+    // The audio player wraps errors in its own class, but keeps their name.
+    const reason = error?.name === "UserError" ? error.message : "Something went wrong while playing it.";
     const name = track ? formatTrack(track) : "a song";
     void this.send(`⚠️ Skipped ${name}: ${reason}`);
   }
@@ -248,7 +257,7 @@ export class GuildPlayer {
     const channel = this.guild.channels.cache.get(this.channelId);
     const hasListeners = channel?.isVoiceBased() && channel.members.some((member) => !member.user.bot);
 
-    if ((this.current || this.pendingAdds > 0) && hasListeners) {
+    if (this.inUse && hasListeners) {
       if (this.leaveTimer) clearTimeout(this.leaveTimer);
       this.leaveTimer = null;
     } else {
@@ -268,9 +277,9 @@ export class GuildPlayer {
     }
   }
 
-  /** Stops the music, clears the queue and leaves voice. */
-  destroy() {
-    if (this.destroyed) return;
+  /** Stops the music, clears the queue and leaves voice. Resolves once the player card is gone. */
+  destroy(): Promise<void> {
+    if (this.destroyed) return this.cardUpdate;
     this.destroyed = true;
     if (players.get(this.guild.id) === this) players.delete(this.guild.id);
     if (this.leaveTimer) clearTimeout(this.leaveTimer);
@@ -280,5 +289,6 @@ export class GuildPlayer {
     for (const track of this.upcoming.splice(0)) track.unload();
     if (this.connection.state.status !== VoiceConnectionStatus.Destroyed) this.connection.destroy();
     this.updateCard("replace");
+    return this.cardUpdate;
   }
 }
