@@ -1,50 +1,55 @@
 # General BAE
 
-An open-source, self-hostable Discord bot built to do more than just play music — เจอเนอรัล เบ๊ (General BAE), the one that handles everything.
+เจเนอรัล เบ๊ (General BAE) is a simple, self-hosted Discord music bot. It sends YouTube's original audio to Discord without re-encoding it. Free and open source, with no accounts or API keys beyond your Discord bot token.
 
-## Features
+## Using it
 
-- **Music**: `/play` (YouTube links/search or Spotify track/playlist links), `/pause`, `/resume`, `/stop`, `/skip`, `/queue`, `/volume` (persists per server)
-- **Core**: `/ping`
-- More feature modules (moderation, utility, fun, etc.) can be added under `src/features/` without touching existing code — see [CLAUDE.md](./CLAUDE.md) for the architecture.
+Join a voice channel and type `/play` with a song name, a YouTube link or a Spotify song link. The player card has buttons for pause, skip, stop and the queue.
 
-## Requirements
+| Command | What it does |
+|---|---|
+| `/play` | Play a song, or add it to the queue |
+| `/pause`, `/resume` | Pause and carry on |
+| `/skip` | Go to the next song |
+| `/queue` | See what's coming up |
+| `/stop` | Stop, clear the queue and leave |
 
-- Node.js 20+
-- A Discord application + bot token ([Discord Developer Portal](https://discord.com/developers/applications))
-- (Optional) Spotify app credentials for higher-throughput Spotify link resolution ([Spotify Dashboard](https://developer.spotify.com/dashboard)) — Spotify links work without this via public metadata lookup, but adding credentials avoids rate limits.
+- To change the volume, right-click the bot in the voice channel. It only changes for you.
+- The first song takes around 10 seconds to start. Queued songs are loaded ahead of time.
+- The bot leaves after 5 minutes with nothing playing or nobody listening.
+- Playlists, livestreams and anything over 3 hours aren't supported.
 
-## Setup
+## Setting it up
+
+You need a machine with Docker Compose.
+
+1. Create an application in the [Discord Developer Portal](https://discord.com/developers/applications), then copy its token from the **Bot** page.
+2. Under **OAuth2 > URL Generator**, tick `bot` and `applications.commands`. Then tick **View Channels**, **Send Messages**, **Embed Links**, **Connect** and **Speak**. Open the generated link to add the bot to your server.
+3. On your machine:
+
+   ```bash
+   git clone https://github.com/mongkhonthamPEG/general_bae_bot.git
+   cd general_bae_bot
+   cp .env.example .env   # then put your token in .env
+   docker compose up -d --build
+   ```
+
+The bot registers its slash commands when it starts. It also updates yt-dlp at startup and once a day, waiting until no music is playing.
+
+**If nothing plays**, run `docker compose logs -f`. If YouTube changed something, `docker compose restart` picks up the newest yt-dlp.
+
+## Developing
+
+You need Node.js 22.12+ and [yt-dlp](https://github.com/yt-dlp/yt-dlp) with its default extras (`pip install "yt-dlp[default]"`).
 
 ```bash
 npm install
 cp .env.example .env
-# Fill in DISCORD_TOKEN, DISCORD_CLIENT_ID, and optionally DISCORD_DEV_GUILD_ID + Spotify credentials
-
-npm run db:generate   # generate SQL migrations from src/db/schema.ts
-npm run db:migrate    # apply migrations to the local SQLite database
-
-npm run deploy-commands  # register slash commands with Discord
-npm run dev               # start the bot in watch mode
+npm run dev
 ```
 
-Set `DISCORD_DEV_GUILD_ID` during development — guild-scoped commands update instantly, while global commands take up to an hour to propagate.
-
-## Production
-
-```bash
-npm run build
-npm start
-```
-
-Or with Docker:
-
-```bash
-docker compose up -d --build
-```
-
-The SQLite database lives in `./data`, which is mounted as a volume so it survives container rebuilds.
+See [CLAUDE.md](./CLAUDE.md) for the architecture.
 
 ## License
 
-MIT — see [LICENSE](./LICENSE).
+MIT. See [LICENSE](./LICENSE).

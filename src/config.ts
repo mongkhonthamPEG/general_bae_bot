@@ -3,12 +3,10 @@ import { z } from "zod";
 
 const envSchema = z.object({
   DISCORD_TOKEN: z.string().min(1, "DISCORD_TOKEN is required"),
-  DISCORD_CLIENT_ID: z.string().min(1, "DISCORD_CLIENT_ID is required"),
   DISCORD_DEV_GUILD_ID: z.string().optional(),
-  SPOTIFY_CLIENT_ID: z.string().optional(),
-  SPOTIFY_CLIENT_SECRET: z.string().optional(),
-  DATABASE_PATH: z.string().default("data/general-bae.sqlite"),
-  PLAYER_DEBUG: z.coerce.boolean().default(false),
+  YT_DLP_PATH: z.string().default("yt-dlp"),
+  /** pip that owns yt-dlp. When set, the bot keeps yt-dlp up to date itself. */
+  YT_DLP_PIP: z.string().optional(),
 });
 
 const parsed = envSchema.safeParse(process.env);

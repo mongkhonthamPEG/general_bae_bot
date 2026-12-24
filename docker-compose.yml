@@ -1,8 +1,7 @@
 services:
   general-bae:
     build: .
+    init: true
     restart: unless-stopped
     env_file:
       - .env
-    volumes:
-      - ./data:/app/data

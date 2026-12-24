@@ -11,6 +11,6 @@ export default tseslint.config(
     },
   },
   {
-    ignores: ["dist/", "drizzle/", "node_modules/"],
+    ignores: ["dist/", "node_modules/"],
   },
 );

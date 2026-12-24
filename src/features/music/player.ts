@@ -1,129 +1,284 @@
-import { DefaultExtractors } from "@discord-player/extractor";
-import type { Client } from "discord.js";
-import { Player } from "discord-player";
-import { YoutubeiExtractor } from "discord-player-youtubei";
-import { spawn } from "node:child_process";
-import { platform } from "node:os";
-import { fileURLToPath } from "node:url";
-import { join } from "node:path";
-import { config } from "../../config.js";
-import { getGuildSettings } from "../../db/guildSettings.js";
+import {
+  AudioPlayerStatus,
+  createAudioPlayer,
+  createAudioResource,
+  entersState,
+  joinVoiceChannel,
+  StreamType,
+  VoiceConnectionStatus,
+  type VoiceConnection,
+} from "@discordjs/voice";
+import {
+  ActionRowBuilder,
+  ButtonBuilder,
+  ButtonStyle,
+  EmbedBuilder,
+  escapeMarkdown,
+  type Message,
+  type SendableChannels,
+  type VoiceBasedChannel,
+} from "discord.js";
+import { UserError } from "./request.js";
+import { Track } from "./track.js";
 
-const ytDlpPath = join(
-  fileURLToPath(new URL("../../../", import.meta.url)),
-  `node_modules/youtube-dl-exec/bin/yt-dlp${platform() === "win32" ? ".exe" : ""}`,
-);
+const LEAVE_AFTER_MS = 5 * 60 * 1000;
+const MAX_UPCOMING = 100;
 
-/**
- * discord-player v7 dropped its bundled YouTube extractor (YouTube's anti-bot
- * changes made it too unreliable to ship by default), so YouTube playback is
- * handled by discord-player-youtubei instead. Everything else (Spotify link
- * resolution, SoundCloud, etc.) comes from the bundled DefaultExtractors.
- *
- * As of mid-2026, YouTube has moved most videos to server-side adaptive
- * streaming (SABR), which no longer exposes the direct/signed format URLs
- * that discord-player-youtubei's own stream resolution relies on -- every
- * format comes back with empty url/cipher fields regardless of client or
- * authentication. yt-dlp tracks YouTube's extraction changes far more
- * closely than youtubei.js does, so we override stream resolution to shell
- * out to it while still using discord-player-youtubei for search/metadata.
- *
- * We hand FFmpeg a live yt-dlp process (stdout piped) rather than a raw
- * googlevideo URL string. googlevideo serves audio in byte-range chunks and
- * closes the connection at each chunk boundary; FFmpeg fetching the URL
- * directly doesn't know to re-request the next range, so its `-reconnect`
- * flags kick in and briefly stall on every chunk boundary, which is heard as
- * a rhythmic quiet/loud (buffer-empty/buffer-refilled) pulse. yt-dlp's own
- * downloader handles that range continuation internally, so piping its
- * output gives FFmpeg one continuous byte stream instead.
- */
-export async function initPlayer(client: Client): Promise<Player> {
-  const player = Player.create(client);
+const players = new Map<string, GuildPlayer>();
 
-  await player.extractors.register(YoutubeiExtractor, {
-    createStream: async (track) => {
-      const ytDlpProcess = spawn(
-        ytDlpPath,
-        [track.url, "-o", "-", "-f", "bestaudio", "--no-warnings", "--no-playlist", "-q"],
-        { stdio: ["ignore", "pipe", "pipe"] },
-      );
+export function getPlayer(guildId: string): GuildPlayer | undefined {
+  return players.get(guildId);
+}
 
-      let stderrOutput = "";
-      ytDlpProcess.stderr.on("data", (chunk: Buffer) => {
-        const text = chunk.toString();
-        stderrOutput += text;
-        console.error(`[yt-dlp] ${text.trim()}`);
-      });
+export function getOrCreatePlayer(voice: VoiceBasedChannel, text: SendableChannels | null): GuildPlayer {
+  const existing = players.get(voice.guild.id);
+  if (existing) return existing;
+  const player = new GuildPlayer(voice, text);
+  players.set(voice.guild.id, player);
+  return player;
+}
 
-      const kill = () => {
-        if (!ytDlpProcess.killed) ytDlpProcess.kill();
-      };
-      ytDlpProcess.stdout.once("close", kill);
-      // FFmpeg's transcoder doesn't propagate its own destruction upstream when
-      // playback is cancelled mid-download (e.g. skip/stop), so without this the
-      // yt-dlp process would keep running/downloading in the background.
-      ytDlpProcess.stdout.once("unpipe", kill);
+export function isAnyPlayerActive(): boolean {
+  return players.size > 0;
+}
 
-      // yt-dlp always produces a live, truthy stdout stream immediately, even for
-      // videos it ultimately fails to fetch (age-restricted/geo-blocked/removed),
-      // so discord-player-youtubei's `if (!stream) throw` check never catches
-      // those failures. Wait for either the first readable chunk or a non-zero
-      // exit so a real failure rejects this promise instead, letting it flow
-      // through discord-player's normal error/skip handling. `once("readable")`
-      // (not "data") is used so the stream stays paused and no bytes are lost
-      // before discord-player attaches its own consumer via `.pipe()`.
-      await new Promise<void>((resolve, reject) => {
-        ytDlpProcess.stdout.once("readable", resolve);
-        ytDlpProcess.once("error", reject);
-        ytDlpProcess.once("exit", (code) => {
-          if (code !== 0) {
-            reject(new Error(`yt-dlp exited with code ${code}: ${stderrOutput.trim()}`));
-          }
-        });
-      });
+export function stopAllPlayers() {
+  for (const player of players.values()) player.destroy();
+}
 
-      return ytDlpProcess.stdout;
-    },
+export function formatTrack(track: Track): string {
+  const { seconds } = track;
+  const title = escapeMarkdown(track.title).replace(/[[\]]/g, "\\$&");
+  const length =
+    seconds === null
+      ? ""
+      : ` (${new Date(seconds * 1000).toISOString().slice(seconds >= 3600 ? 11 : 14, 19).replace(/^0/, "")})`;
+  return `[${title}](<${track.url}>)${length}`;
+}
+
+/** One guild's queue, voice connection and player card. */
+export class GuildPlayer {
+  current: Track | null = null;
+  readonly upcoming: Track[] = [];
+
+  private readonly audio = createAudioPlayer({
+    // Ride out up to 20 seconds of slow download instead of ending the track.
+    behaviors: { maxMissedFrames: 1000 },
   });
-  await player.extractors.loadMulti(DefaultExtractors);
+  private readonly connection: VoiceConnection;
+  private readonly guild;
+  private readonly initialChannelId: string;
+  private adding: Promise<unknown> = Promise.resolve();
+  private pendingAdds = 0;
+  private cardUpdate: Promise<void> = Promise.resolve();
+  private card: Message | null = null;
+  private leaveTimer: NodeJS.Timeout | null = null;
+  private destroyed = false;
 
-  player.events.on("error", (queue, error) => {
-    console.error(`[Player] General error in guild ${queue.guild.id}:`, error);
-  });
-
-  player.events.on("playerError", (queue, error) => {
-    console.error(`[Player] Playback error in guild ${queue.guild.id}:`, error);
-  });
-
-  player.events.on("playerStart", (queue, track) => {
-    console.log(`[Player] Started playing "${track.title}" in guild ${queue.guild.id}`);
-
-    // discord-player only threads `disableCompressor` through once its internal
-    // _lastFiltersCache.compressor has been populated by a live dispatcher event --
-    // which never happens on a queue's first track, so the compressor is silently
-    // forced on (with hardcoded defaults) regardless of this setting until track 2.
-    // Controlling the live transformer directly here works from track 1 onward.
-    const { disableCompressor } = getGuildSettings(queue.guild.id);
-    if (disableCompressor) {
-      queue.filters.compressor?.disable();
-    } else {
-      queue.filters.compressor?.enable();
-    }
-  });
-
-  player.events.on("emptyQueue", (queue) => {
-    console.log(`[Player] Queue empty in guild ${queue.guild.id}`);
-  });
-
-  if (config.PLAYER_DEBUG) {
-    player.on("debug", (message) => {
-      console.log(`[Player debug] ${message}`);
+  constructor(
+    voice: VoiceBasedChannel,
+    private readonly text: SendableChannels | null,
+  ) {
+    this.guild = voice.guild;
+    this.initialChannelId = voice.id;
+    this.connection = joinVoiceChannel({
+      guildId: voice.guild.id,
+      channelId: voice.id,
+      adapterCreator: voice.guild.voiceAdapterCreator,
     });
+    this.connection.subscribe(this.audio);
+    this.connection.on("error", (error) => console.error("[voice]", error));
+    this.connection.on(VoiceConnectionStatus.Destroyed, () => this.destroy());
+    this.connection.on(VoiceConnectionStatus.Disconnected, () => void this.recoverConnection());
 
-    player.events.on("debug", (queue, message) => {
-      console.log(`[Queue debug] ${queue.guild.id}: ${message}`);
+    this.audio.on("error", ({ message }) => this.announceFailure(this.current, message));
+    this.audio.on(AudioPlayerStatus.Idle, () => this.playNext());
+  }
+
+  /** The channel the bot is in now, which changes if someone drags it elsewhere. */
+  get channelId(): string {
+    return this.guild.members.me?.voice.channelId ?? this.initialChannelId;
+  }
+
+  get paused(): boolean {
+    return this.audio.state.status === AudioPlayerStatus.Paused;
+  }
+
+  /** Adds a track and returns its place in line, where 0 means it is playing now. */
+  add(input: string): Promise<{ track: Track; position: number }> {
+    this.pendingAdds++;
+    this.updateLeaveTimer();
+    // One at a time, so tracks keep the order people asked for them in.
+    const result = this.adding.then(() => this.addNow(input));
+    this.adding = result.catch(() => {});
+    return result.finally(() => {
+      this.pendingAdds--;
+      // Don't sit in the channel when the very first request fails.
+      if (!this.current && this.pendingAdds === 0 && !this.card) this.destroy();
+      else this.updateLeaveTimer();
     });
   }
 
-  return player;
+  private async addNow(input: string) {
+    this.assertAlive();
+    if (this.upcoming.length >= MAX_UPCOMING) throw new UserError("The queue is full.");
+
+    const track = this.current ? await Track.find(input) : await Track.findAndLoad(input);
+    if (this.destroyed) track.unload();
+    this.assertAlive();
+    try {
+      await entersState(this.connection, VoiceConnectionStatus.Ready, 20_000);
+    } catch {
+      track.unload();
+      this.assertAlive();
+      this.destroy();
+      throw new UserError("I couldn't connect to your voice channel. Please try again.");
+    }
+    if (this.destroyed) track.unload();
+    this.assertAlive();
+
+    this.upcoming.push(track);
+    if (!this.current) {
+      this.playNext();
+      return { track, position: 0 };
+    }
+    this.upcoming[0]?.load();
+    this.updateCard("edit");
+    return { track, position: this.upcoming.length };
+  }
+
+  private assertAlive() {
+    if (this.destroyed) throw new UserError("The music was stopped before that song was ready.");
+  }
+
+  /** Returns false if the track hasn't started yet, when there is nothing to pause. */
+  pause(): boolean {
+    const paused = this.audio.pause() || this.paused;
+    this.updateCard("edit");
+    return paused;
+  }
+
+  resume() {
+    this.audio.unpause();
+    this.updateCard("edit");
+  }
+
+  skip() {
+    // Going idle moves on to the next track.
+    this.audio.stop(true);
+  }
+
+  private playNext() {
+    if (this.destroyed) return;
+    this.current?.unload();
+    this.current = null;
+
+    while (!this.current) {
+      const next = this.upcoming.shift();
+      if (!next) break;
+      const stream = next.load();
+      if (stream.destroyed) {
+        this.announceFailure(next, stream.errored?.message);
+        next.unload();
+        continue;
+      }
+      this.current = next;
+      this.audio.play(createAudioResource(stream, { inputType: StreamType.WebmOpus }));
+    }
+
+    this.upcoming[0]?.load();
+    this.updateCard("replace");
+    this.updateLeaveTimer();
+  }
+
+  private announceFailure(track: Track | null, reason = "The download failed.") {
+    const name = track ? formatTrack(track) : "a song";
+    void this.send(`⚠️ Skipped ${name}: ${reason}`);
+  }
+
+  private async send(content: string) {
+    await this.text
+      ?.send({ content, allowedMentions: { parse: [] } })
+      .catch((error) => console.error("Could not send a message:", error));
+  }
+
+  /** "replace" moves the card to the bottom of the chat; "edit" changes it in place. */
+  private updateCard(mode: "edit" | "replace") {
+    // In order, so quick skips can't leave two cards behind.
+    this.cardUpdate = this.cardUpdate.then(async () => {
+      try {
+        if (mode === "edit" && this.card && this.current) {
+          await this.card.edit(this.renderCard(this.current));
+          return;
+        }
+        const old = this.card;
+        this.card = null;
+        await old?.delete().catch(() => {});
+        if (this.current && !this.destroyed) {
+          this.card = (await this.text?.send(this.renderCard(this.current))) ?? null;
+        }
+      } catch (error) {
+        console.error("Could not update the player card:", error);
+      }
+    });
+  }
+
+  private renderCard(track: Track) {
+    const next = this.upcoming[0];
+    const embed = new EmbedBuilder()
+      .setAuthor({ name: this.paused ? "Paused" : "Now playing" })
+      .setDescription(`**${formatTrack(track)}**\n${escapeMarkdown(track.author)}`);
+    if (next) embed.setFooter({ text: `Next: ${next.title}`.slice(0, 200) });
+
+    const toggle = this.paused
+      ? new ButtonBuilder().setCustomId("resume").setLabel("Resume").setEmoji("▶️").setStyle(ButtonStyle.Success)
+      : new ButtonBuilder().setCustomId("pause").setLabel("Pause").setEmoji("⏸️").setStyle(ButtonStyle.Primary);
+    const row = new ActionRowBuilder<ButtonBuilder>().addComponents(
+      toggle,
+      new ButtonBuilder().setCustomId("skip").setLabel("Skip").setEmoji("⏭️").setStyle(ButtonStyle.Secondary),
+      new ButtonBuilder().setCustomId("stop").setLabel("Stop").setEmoji("⏹️").setStyle(ButtonStyle.Danger),
+      new ButtonBuilder().setCustomId("queue").setLabel("Queue").setEmoji("📜").setStyle(ButtonStyle.Secondary),
+    );
+    return { embeds: [embed], components: [row] };
+  }
+
+  /** Leaves after a while with nothing playing or nobody listening. */
+  updateLeaveTimer() {
+    if (this.destroyed) return;
+    const channel = this.guild.channels.cache.get(this.channelId);
+    const hasListeners = channel?.isVoiceBased() && channel.members.some((member) => !member.user.bot);
+
+    if ((this.current || this.pendingAdds > 0) && hasListeners) {
+      if (this.leaveTimer) clearTimeout(this.leaveTimer);
+      this.leaveTimer = null;
+    } else {
+      this.leaveTimer ??= setTimeout(() => this.destroy(), LEAVE_AFTER_MS);
+    }
+  }
+
+  private async recoverConnection() {
+    try {
+      // Being moved to another channel looks like a disconnect at first, then reconnects by itself.
+      await Promise.race([
+        entersState(this.connection, VoiceConnectionStatus.Signalling, 5_000),
+        entersState(this.connection, VoiceConnectionStatus.Connecting, 5_000),
+      ]);
+    } catch {
+      this.destroy();
+    }
+  }
+
+  /** Stops the music, clears the queue and leaves voice. */
+  destroy() {
+    if (this.destroyed) return;
+    this.destroyed = true;
+    if (players.get(this.guild.id) === this) players.delete(this.guild.id);
+    if (this.leaveTimer) clearTimeout(this.leaveTimer);
+    this.audio.stop(true);
+    this.current?.unload();
+    this.current = null;
+    for (const track of this.upcoming.splice(0)) track.unload();
+    if (this.connection.state.status !== VoiceConnectionStatus.Destroyed) this.connection.destroy();
+    this.updateCard("replace");
+  }
 }
