@@ -78,7 +78,8 @@ test("the bot leaves five minutes after the last listener does", async () => {
   const justBefore = getPlayer(guild.id);
   mock.timers.tick(1);
   const after = getPlayer(guild.id);
-  // Before asserting, because cleaning up after a failure needs real timers.
+  // Clean up while the timers are still fake, or a failure here would hang the test run.
+  void after?.destroy();
   mock.timers.reset();
 
   assert.equal(justBefore, player);
